@@ -16,41 +16,62 @@
 #include <DNSServer.h>
 #include <esp_ota_ops.h>
 #include <driver/gpio.h>
+#include <soc/usb_serial_jtag_struct.h>
+#include "lock_logic.h"
 
-#define FW_VERSION "2.2.4"
+#define FW_VERSION "3.0.0"
 
 // =====================================================================
-// Pin Map — ESP32-S3-WROOM-1 N16R8
-// GPIO 22–33 = internal flash/PSRAM — not on board headers
+// Pin Map — main board v2.0, ESP32-S3-WROOM-1 N16R8
+// Firmware 3.x is for this board only: 2.x used other Wiegand pins and had
+// no power switches, so do not flash 3.x on older hardware.
+// GPIO 26–37 = internal flash/PSRAM (35–37 because the PSRAM is octal)
 // RTC-capable GPIOs on S3: 0–21 only
 // ADC1 on S3: GPIO 1–10 (ADC2 unusable with WiFi)
-// GPIO 19/20 = USB D+/D- — never use as outputs
+// GPIO 19/20 = USB D-/D+, used here as inputs — see boardPinsInit()
+// Every *_EN output has a pull-down on the board, so it is off in deep sleep
 // =====================================================================
-#define D0_PIN           5
-#define D1_PIN           13
+#define D0_PIN           42
+#define D1_PIN           41
 #define TOUCH_PIN        7    // RTC GPIO — EXT0 deep-sleep wake
-#define BOOST_12V_EN_PIN 14
+#define REED_PIN         9    // RTC GPIO — door sensor to GND: LOW = door closed
+#define BOOST_12V_EN_PIN 14   // reader supply (load switch + 12 V boost)
+#define SERVO_PWR_EN_PIN 21   // servo supply
+#define LED_PWR_EN_PIN   47   // LED supply
+#define BATT_MEAS_EN_PIN 15   // connects the battery divider
 #define DHTPIN           16   // DS18B20 OneWire
 #define BAT_ADC          4    // ADC1_CH3 — works with WiFi on
 #define SERVO_PIN        8    // Servo PWM signal — RTC GPIO, held LOW during sleep
 #define LED_PIN          6    // WS2812B data
-#define LED_COUNT        12
+#define CHG_PG_PIN       17   // charger, open drain: LOW = input power good
+#define CHG_STAT1_PIN    18   // charger, open drain
+#define CHG_STAT2_PIN    19   // charger, open drain
+#define SRC_STAT_PIN     20   // input selector: HIGH = USB-C, LOW = solar
+#define RAIL_PG_PIN      48   // 4.5 V rail power good
+#define RING_COUNT       12
+#define LED_COUNT        (RING_COUNT + 2)   // ring, then the two status lights
+#define LED_IDX_LOCK     (RING_COUNT)       // green = locked, red = not locked
+#define LED_IDX_BATTERY  (RING_COUNT + 1)   // blue = charging, else green/amber/red
 
 // Compile-time GPIO enum constants required by RTC/sleep API
 #define SERVO_PIN_GPIO   GPIO_NUM_8
 #define TOUCH_GPIO       GPIO_NUM_7
+#define REED_GPIO        GPIO_NUM_9
 
 // =====================================================================
 // Timing
 // =====================================================================
-#define LOCK_HOLD_MS        10000  // hold time after servo reaches open position
+// LOCK_HOLD_MS and the door timings are in lock_logic.h
 #define LOCK_COOLDOWN_MS    2000
 #define READER_TIMEOUT_MS   15000
 #define WIEGAND_TIMEOUT_US  200000
 #define BOOSTER_SETTLING_MS 80
-#define SERVO_DETACH_MS     1500   // ms after write before detaching servo
+#define SERVO_DETACH_MS     1500   // ms after write before cutting servo signal and power
+#define RAIL_SETTLING_MS    5      // load switch rise time (servo, LEDs)
+#define BAT_SETTLING_MS     3      // battery divider: 5 kOhm into 100 nF
 
 #define SLEEP_TIMEOUT_MS        300000
+#define DOOR_WAKE_TIMEOUT_MS    60000  // awake time after waking only to lock the door
 #define REPORT_INTERVAL_US      (10ULL * 60ULL * 1000000ULL)
 #define WIFI_CONNECT_TIMEOUT_MS 20000  // total budget, blocking (timer wake only)
 #define WIFI_TRY_MS             8000   // per-network attempt, non-blocking
@@ -254,7 +275,7 @@ int plogGetIdx(int pos) {
 // State Machine
 // =====================================================================
 enum SystemState { IDLE, READER_ACTIVE, LOCK_OPEN };
-enum WakeReason  { WAKE_BOOT, WAKE_TOUCH, WAKE_TIMER };
+enum WakeReason  { WAKE_BOOT, WAKE_TOUCH, WAKE_TIMER, WAKE_DOOR };
 
 SystemState currentState = IDLE;
 WakeReason  wakeReason   = WAKE_BOOT;
@@ -325,8 +346,15 @@ unsigned long lastPlogMs      = 0;
 
 // Servo runtime config — loaded from Preferences, tunable via /calib
 bool          motorDirSwapped = true;   // true → A(0°)=lock, B(180°)=unlock
-unsigned long lockHoldStart   = 0;
-unsigned long servoDetachAt   = 0;
+unsigned long servoDetachAt   = 0;      // non-zero while the bolts are moving
+
+// Bolt position — kept in NVS as "bolt", so a reset in mid-move is seen as unknown
+LockLogic     lockLogic;
+BoltPos       boltPos         = BOLT_UNKNOWN;
+BoltPos       boltTarget      = BOLT_UNKNOWN;
+unsigned long sleepTimeoutMs  = SLEEP_TIMEOUT_MS;
+
+bool isLocked() { return boltPos == BOLT_LOCKED; }
 
 Servo servo;
 
@@ -352,22 +380,33 @@ void addLog(const char* msg) {
 // =====================================================================
 struct BatteryInfo { int raw; float vbat; int pct; };
 
-static float takeBatReading() {
+SemaphoreHandle_t batMutex = nullptr;   // loop() and the web server both sample
+
+// Battery voltage before calibration. The divider is connected only while
+// sampling. Median of three samples.
+static float readBatRaw(int* rawOut = nullptr) {
+    if (batMutex) xSemaphoreTake(batMutex, portMAX_DELAY);
+    digitalWrite(BATT_MEAS_EN_PIN, HIGH);
+    delay(BAT_SETTLING_MS);
+    if (rawOut) *rawOut = analogRead(BAT_ADC);
     float v[3];
     for (int i = 0; i < 3; i++) {
         delayMicroseconds(500);
-        v[i] = (analogReadMilliVolts(BAT_ADC) / 1000.0f) * 2.0f * batCalFactor;
+        v[i] = (analogReadMilliVolts(BAT_ADC) / 1000.0f) * 2.0f;
     }
+    digitalWrite(BATT_MEAS_EN_PIN, LOW);
+    if (batMutex) xSemaphoreGive(batMutex);
     if (v[0] > v[1]) { float t = v[0]; v[0] = v[1]; v[1] = t; }
     if (v[1] > v[2]) { float t = v[1]; v[1] = v[2]; v[2] = t; }
     if (v[0] > v[1]) { float t = v[0]; v[0] = v[1]; v[1] = t; }
     return v[1];
 }
 
+static float takeBatReading() { return readBatRaw() * batCalFactor; }
+
 BatteryInfo getBatteryInfo() {
     BatteryInfo b;
-    b.raw  = analogRead(BAT_ADC);
-    b.vbat = (analogReadMilliVolts(BAT_ADC) / 1000.0f) * 2.0f * batCalFactor;
+    b.vbat = readBatRaw(&b.raw) * batCalFactor;
     b.pct  = constrain((int)((b.vbat - 3.0f) / 1.2f * 100.0f), 0, 100);
     return b;
 }
@@ -457,11 +496,20 @@ void mqttPublishDiscovery() {
         MQTT_PREFIX "/binary_sensor/" MQTT_DEVICE_ID "/lock/config",
         "{\"name\":\"SmartSafe Lock\","
         "\"state_topic\":\"" MQTT_STATE_TOPIC "\","
-        "\"value_template\":\"{{ value_json.locked }}\","
-        "\"payload_on\":\"true\","
-        "\"payload_off\":\"false\","
+        // Home Assistant: for device_class lock, ON means unlocked
+        "\"value_template\":\"{{ 'OFF' if value_json.locked else 'ON' }}\","
         "\"device_class\":\"lock\","
         "\"unique_id\":\"sbs_lock\","
+        "\"device\":{\"identifiers\":[\"smartsafe_pro\"],\"name\":\"SmartSafe Pro\"}}",
+        true);
+    mqttClient.publish(
+        MQTT_PREFIX "/binary_sensor/" MQTT_DEVICE_ID "/door/config",
+        "{\"name\":\"SmartSafe Door\","
+        "\"state_topic\":\"" MQTT_STATE_TOPIC "\","
+        // buffered records carry no door state: keep the last known value
+        "\"value_template\":\"{{ ('OFF' if value_json.door_closed else 'ON') if value_json.door_closed is defined else this.state | upper }}\","
+        "\"device_class\":\"door\","
+        "\"unique_id\":\"sbs_door\","
         "\"device\":{\"identifiers\":[\"smartsafe_pro\"],\"name\":\"SmartSafe Pro\"}}",
         true);
     mqttClient.publish(
@@ -489,8 +537,9 @@ void mqttPublishState(float temp, float hum, int bat, bool locked) {
     if (isnan(hum))  strcpy(humBuf,  "null"); else snprintf(humBuf,  sizeof(humBuf),  "%.0f", hum);
     char payload[256];
     snprintf(payload, sizeof(payload),
-        "{\"temp\":%s,\"hum\":%s,\"battery\":%d,\"locked\":%s,\"boot_count\":%u}",
-        tempBuf, humBuf, bat, locked ? "true" : "false", bootCount);
+        "{\"temp\":%s,\"hum\":%s,\"battery\":%d,\"locked\":%s,\"door_closed\":%s,\"boot_count\":%u}",
+        tempBuf, humBuf, bat, locked ? "true" : "false",
+        lockLogic.doorClosed ? "true" : "false", bootCount);
     mqttClient.publish(MQTT_STATE_TOPIC, payload, true);
     Serial.printf("[MQTT] State: %s\n", payload);
 }
@@ -610,22 +659,25 @@ void fwMarkValid() {
 }
 
 // =====================================================================
-// USB detection — this board uses a CH343 USB-UART bridge. When USB
-// power is present the bridge drives UART0 RX (GPIO44) idle-HIGH; with
-// our pulldown enabled it reads LOW when the cable is out. While USB
-// powers the board the battery divider reads the 5V rail, so battery
-// sampling must pause.
+// Power source and charger state (TPS2116 input selector, MCP73871 charger)
+// The selector output also floats HIGH when neither input has power, so it
+// is meaningful only while the charger reports input power good.
 // =====================================================================
-#define UART_RX_GPIO GPIO_NUM_44
+bool inputPowerGood()  { return digitalRead(CHG_PG_PIN) == LOW; }
+bool usbPowerPresent() { return inputPowerGood() && digitalRead(SRC_STAT_PIN) == HIGH; }
 
-bool usbHostPresent() {
-    static unsigned long lastChkMs = 0;
-    static bool          present   = false;
-    if (millis() - lastChkMs >= 1000 || lastChkMs == 0) {
-        lastChkMs = millis();
-        present   = (gpio_get_level(UART_RX_GPIO) == 1);
-    }
-    return present;
+const char* powerSource() {
+    if (!inputPowerGood()) return "battery";
+    return usbPowerPresent() ? "usb" : "solar";
+}
+
+const char* chargeState() {
+    if (!inputPowerGood()) return "off";
+    bool s1 = digitalRead(CHG_STAT1_PIN) == LOW, s2 = digitalRead(CHG_STAT2_PIN) == LOW;
+    if (s1 && s2) return "fault";      // thermistor out of range or unplugged, or timer
+    if (s1)       return "charging";
+    if (s2)       return "full";
+    return "off";
 }
 
 // =====================================================================
@@ -868,7 +920,7 @@ void netTick() {
                 mqttFlushBuffer();
                 mqttPublishState(cachedTemp, cachedHum,
                                  batPctAvg >= 0 ? batPctAvg : getBatteryPct(),
-                                 currentState != LOCK_OPEN);
+                                 isLocked());
             } else {
                 Serial.printf("[MQTT] Connect failed rc=%d\n", mqttClient.state());
             }
@@ -909,17 +961,46 @@ void apTick() {
 #define SERVO_DEG_A 0
 #define SERVO_DEG_B 180
 
-void servoUnlock() {
-    int angle = motorDirSwapped ? SERVO_DEG_B : SERVO_DEG_A;
-    Serial.printf("[SERVO] Unlock -> %d deg\n", angle);
+int lockAngle()   { return motorDirSwapped ? SERVO_DEG_A : SERVO_DEG_B; }
+int unlockAngle() { return motorDirSwapped ? SERVO_DEG_B : SERVO_DEG_A; }
+
+void setBoltPos(BoltPos p) {
+    if (p == boltPos) return;
+    boltPos = p;
+    prefs.putUChar("bolt", (uint8_t)p);
+}
+
+// Cut signal and power. The crank sits at dead centre at both ends, so the
+// bolts stay put without holding current.
+void servoOff() {
+    servo.detach();
+    pinMode(SERVO_PIN, OUTPUT);
+    digitalWrite(SERVO_PIN, LOW);
+    digitalWrite(SERVO_PWR_EN_PIN, LOW);
+    servoDetachAt = 0;
+}
+
+void servoMove(int angle) {
+    // The web server calls this from its own task. Mark the move first, so
+    // lockTick() in loop() cannot start a lock in the middle of it.
+    servoDetachAt = millis() + SERVO_DETACH_MS;
+    boltTarget = (angle == lockAngle()) ? BOLT_LOCKED : BOLT_UNLOCKED;
+    if (boltTarget == BOLT_UNLOCKED) lockLogic.onUnlock(millis());
+    setBoltPos(BOLT_UNKNOWN);          // until the move has finished
+    digitalWrite(SERVO_PWR_EN_PIN, HIGH);
+    delay(RAIL_SETTLING_MS);
     servo.attach(SERVO_PIN);
     servo.write(angle);
+    servoDetachAt = millis() + SERVO_DETACH_MS;
+}
+
+void servoUnlock() {
+    Serial.printf("[SERVO] Unlock -> %d deg\n", unlockAngle());
+    servoMove(unlockAngle());
 }
 void servoLock() {
-    int angle = motorDirSwapped ? SERVO_DEG_A : SERVO_DEG_B;
-    Serial.printf("[SERVO] Lock -> %d deg\n", angle);
-    servo.attach(SERVO_PIN);
-    servo.write(angle);
+    Serial.printf("[SERVO] Lock -> %d deg\n", lockAngle());
+    servoMove(lockAngle());
 }
 
 // =====================================================================
@@ -1039,18 +1120,19 @@ function toast(m,t='in'){const el=document.getElementById('toast');el.textConten
 async function fetchSt(){
   try{
     const d=await(await fetch('/api/status')).json();
-    const lk=d.state!=='LOCK_OPEN';
+    const lk=d.locked;
     const ic=document.getElementById('lIco');
     ic.className='lock-ico '+(lk?'lk':'ul');ic.textContent=lk?'🔒':'🔓';
     document.getElementById('lStat').textContent=lk?'Locked':'Unlocked';
-    const stMap={IDLE:'Idle',READER_ACTIVE:'Reader Active',LOCK_OPEN:'Door Open'};
-    document.getElementById('lSub').textContent='State: '+(stMap[d.state]||d.state);
+    const stMap={IDLE:'Idle',READER_ACTIVE:'Reader Active',LOCK_OPEN:'Unlocked'};
+    document.getElementById('lSub').textContent='Door '+(d.door_closed?'closed':'open')+' · '+(stMap[d.state]||d.state);
     document.getElementById('tVal').textContent=(d.temp>-40)?d.temp.toFixed(1):'ERR';
     const b=Math.min(100,Math.max(0,d.battery));
     document.getElementById('bVal').textContent=b+'%';
     const bf=document.getElementById('bBar');bf.style.width=b+'%';
     bf.className='bat-fill '+(b>50?'hi':b>20?'md':'lo');
-    document.getElementById('usbBadge').style.display=d.usb?'inline':'none';
+    const ub=document.getElementById('usbBadge');ub.style.display=d.source!=='battery'?'inline':'none';
+    ub.textContent=(d.source==='usb'?'⚡ USB':'☀ Solar')+(d.charge==='off'?'':' · '+d.charge);
     if(d.bat_raw!==undefined)document.getElementById('bDbg').innerHTML='raw: '+d.bat_raw+'<br>'+parseFloat(d.bat_v).toFixed(3)+' V';
     document.getElementById('wRssi').textContent=d.rssi+' dBm';
     const wb=document.getElementById('wBars');
@@ -1340,7 +1422,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 const stMap={
   IDLE:{label:'IDLE',cls:'idle',desc:'Idle'},
   READER_ACTIVE:{label:'READER ACTIVE',cls:'active',desc:'RFID reader active'},
-  LOCK_OPEN:{label:'LOCK OPEN',cls:'open',desc:'Door open'}
+  LOCK_OPEN:{label:'LOCK OPEN',cls:'open',desc:'Unlocked'}
 };
 function fmtUp(s){const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),sec=s%60;return(h?h+'h ':'')+m+'m '+sec+'s';}
 async function refresh(){
@@ -1876,15 +1958,46 @@ void ledSetEffect(LedEffect effect, LedEffect returnTo = LED_OFF, uint32_t pause
     }
 }
 
+bool ledPowered = false;
+
+void ledPower(bool on) {
+    if (on == ledPowered) return;
+    ledPowered = on;
+    if (on) {
+        digitalWrite(LED_PWR_EN_PIN, HIGH);
+        delay(RAIL_SETTLING_MS);
+    } else {
+        digitalWrite(LED_PIN, LOW);
+        digitalWrite(LED_PWR_EN_PIN, LOW);
+    }
+}
+
+// Every frame ends here: adds the two status lights and sends the chain
+void ledShow() {
+    ring.setPixelColor(LED_IDX_LOCK, isLocked() ? ring.Color(0, 180, 0) : ring.Color(180, 0, 0));
+    uint32_t c = 0;
+    if      (strcmp(chargeState(), "charging") == 0) c = ring.Color(0, 0, 180);
+    else if (batPctAvg > 50)                         c = ring.Color(0, 180, 0);
+    else if (batPctAvg > 20)                         c = ring.Color(180, 90, 0);
+    else if (batPctAvg >= 0)                         c = ring.Color(180, 0, 0);
+    ring.setPixelColor(LED_IDX_BATTERY, c);
+    ring.show();
+}
+
 void ledUpdate() {
     unsigned long t = millis() - ledEffectStart;
 
+    // The status lights stay on while the safe is unlocked
+    bool needed = ledEffect != LED_OFF || currentState == LOCK_OPEN;
+    ledPower(needed);
+    if (!needed) return;
+
     switch (ledEffect) {
         case LED_OFF:
-            ring.clear(); ring.show(); break;
+            ring.clear(); ledShow(); break;
 
         case LED_PAUSE:
-            ring.clear(); ring.show();
+            ring.clear(); ledShow();
             if (t >= ledPauseDuration) {
                 ledEffect       = ledPendingEffect;
                 ledReturnEffect = ledPendingReturn;
@@ -1894,11 +2007,11 @@ void ledUpdate() {
 
         case LED_RAINBOW:
             rainbowHue += 256;
-            for (int i = 0; i < LED_COUNT; i++) {
-                uint16_t hue = rainbowHue + (uint16_t)(i * 65536L / LED_COUNT);
+            for (int i = 0; i < RING_COUNT; i++) {
+                uint16_t hue = rainbowHue + (uint16_t)(i * 65536L / RING_COUNT);
                 ring.setPixelColor(i, ring.gamma32(ring.ColorHSV(hue, 255, 200)));
             }
-            ring.show(); break;
+            ledShow(); break;
 
         case LED_BLUE_FADE: {
             // 1-second cycle: 500ms up + 500ms down, continuous
@@ -1907,8 +2020,8 @@ void ledUpdate() {
                          ? (uint8_t)((t % period) * 255 / half)
                          : (uint8_t)((period - t % period) * 255 / half);
             uint32_t c = ring.Color(0, 0, br);
-            for (int i = 0; i < LED_COUNT; i++) ring.setPixelColor(i, c);
-            ring.show(); break;
+            for (int i = 0; i < RING_COUNT; i++) ring.setPixelColor(i, c);
+            ledShow(); break;
         }
 
         case LED_GREEN_BLINK:
@@ -1919,8 +2032,8 @@ void ledUpdate() {
             uint32_t tc = t % cycle;
             uint32_t c  = (ledEffect == LED_GREEN_BLINK)
                           ? ring.Color(0, 180, 0) : ring.Color(180, 0, 0);
-            if (tc < on_ms) { for (int i=0;i<LED_COUNT;i++) ring.setPixelColor(i,c); ring.show(); }
-            else            { ring.clear(); ring.show(); }
+            if (tc < on_ms) { for (int i=0;i<RING_COUNT;i++) ring.setPixelColor(i,c); ledShow(); }
+            else            { ring.clear(); ledShow(); }
             break;
         }
 
@@ -1934,8 +2047,8 @@ void ledUpdate() {
                                       : (uint8_t)((cycle - tc) * 255 / half);
             uint32_t c = (ledEffect == LED_GREEN_FADE)
                          ? ring.Color(0, br, 0) : ring.Color(br, 0, 0);
-            for (int i = 0; i < LED_COUNT; i++) ring.setPixelColor(i, c);
-            ring.show(); break;
+            for (int i = 0; i < RING_COUNT; i++) ring.setPixelColor(i, c);
+            ledShow(); break;
         }
     }
 }
@@ -1944,22 +2057,15 @@ void ledUpdate() {
 // FSM
 // =====================================================================
 void setSystemState(SystemState newState) {
-    SystemState prevState = currentState;
     currentState  = newState;
     stateTimer    = millis();
     activityTimer = millis();
 
     if (newState == IDLE) {
-        lockHoldStart = 0;
         digitalWrite(BOOST_12V_EN_PIN, LOW);
-        if (prevState == LOCK_OPEN) {
-            plogAdd(cachedTemp, (uint8_t)constrain(batPctAvg >= 0 ? batPctAvg : getBatteryPct(), 0, 100), 2);
-            servoLock();
-            servoDetachAt = millis() + SERVO_DETACH_MS;
-        }
         editMode = false;
         ledSetEffect(LED_OFF);
-        Serial.println("[FSM] IDLE — locking");
+        Serial.println("[FSM] IDLE");
     } else if (newState == READER_ACTIVE) {
         digitalWrite(BOOST_12V_EN_PIN, HIGH);
         boosterStartTime = millis();
@@ -1970,14 +2076,86 @@ void setSystemState(SystemState newState) {
     } else if (newState == LOCK_OPEN) {
         plogAdd(cachedTemp, (uint8_t)constrain(batPctAvg >= 0 ? batPctAvg : getBatteryPct(), 0, 100), 1);
         servoUnlock();
-        // Detach once it reaches the open position — no need to keep
-        // driving the servo for the full LOCK_HOLD_MS hold.
-        servoDetachAt = millis() + SERVO_DETACH_MS;
-        lockHoldStart = millis();
         digitalWrite(BOOST_12V_EN_PIN, LOW);
         lastUnlockTime = millis();
         Serial.println("[FSM] LOCK_OPEN — unlocking");
     }
+}
+
+// =====================================================================
+// Door and bolts — the only place that locks (see lock_logic.h)
+// =====================================================================
+bool readDoorClosed() { return digitalRead(REED_PIN) == LOW; }
+
+void lockTick() {
+    if (lockLogic.sample(readDoorClosed(), millis())) {
+        activityTimer = millis();
+        addLog(lockLogic.doorClosed ? "Door closed" : "Door opened");
+        Serial.printf("[DOOR] %s\n", lockLogic.doorClosed ? "closed" : "open");
+        if (mqttClient.connected())
+            mqttPublishState(cachedTemp, cachedHum, getBatteryPct(), isLocked());
+    }
+
+    // Move finished: cut signal and power, record where the bolts are
+    if (servoDetachAt > 0 && (long)(millis() - servoDetachAt) >= 0) {
+        servoOff();
+        // Bolts out with the door open (calibration page) is not "locked"
+        setBoltPos(boltTarget == BOLT_LOCKED && !lockLogic.doorClosed ? BOLT_UNKNOWN : boltTarget);
+        Serial.printf("[SERVO] Off, bolts %s\n", isLocked() ? "locked" : "open");
+        if (isLocked()) {
+            addLog("Door locked");
+            plogAdd(cachedTemp, (uint8_t)constrain(batPctAvg >= 0 ? batPctAvg : getBatteryPct(), 0, 100), 2);
+        }
+        if (mqttClient.connected())
+            mqttPublishState(cachedTemp, cachedHum, getBatteryPct(), isLocked());
+    }
+
+    if (servoDetachAt == 0 && !otaBusy && lockLogic.shouldLock(boltPos, millis())) {
+        servoLock();
+        if (currentState == LOCK_OPEN) setSystemState(IDLE);
+    }
+}
+
+// =====================================================================
+// Board
+// =====================================================================
+void boardPinsInit() {
+    // GPIO19/20 belong to the USB peripheral after reset; release them
+    USB_SERIAL_JTAG.conf0.usb_pad_enable = 0;
+
+    const uint8_t outputs[] = { BOOST_12V_EN_PIN, SERVO_PWR_EN_PIN, LED_PWR_EN_PIN,
+                                BATT_MEAS_EN_PIN, LED_PIN };
+    for (uint8_t pin : outputs) { digitalWrite(pin, LOW); pinMode(pin, OUTPUT); digitalWrite(pin, LOW); }
+
+    const uint8_t inputs[] = { CHG_PG_PIN, CHG_STAT1_PIN, CHG_STAT2_PIN, SRC_STAT_PIN, RAIL_PG_PIN };
+    for (uint8_t pin : inputs) pinMode(pin, INPUT);   // pulled up on the board
+
+    rtc_gpio_hold_dis(REED_GPIO);      // may be held after an EXT1 wake
+    pinMode(REED_PIN, INPUT_PULLUP);   // helps the weak 1.4 MOhm on the board
+}
+
+void enterDeepSleep() {
+    servoOff();
+    digitalWrite(BOOST_12V_EN_PIN, LOW);
+    digitalWrite(LED_PIN, LOW);
+    digitalWrite(LED_PWR_EN_PIN, LOW);
+    digitalWrite(BATT_MEAS_EN_PIN, LOW);
+
+    rtc_gpio_init(SERVO_PIN_GPIO);
+    rtc_gpio_set_direction(SERVO_PIN_GPIO, RTC_GPIO_MODE_OUTPUT_ONLY);
+    rtc_gpio_set_level(SERVO_PIN_GPIO, 0);
+    rtc_gpio_hold_en(SERVO_PIN_GPIO);
+
+    // The board's 1.4 MOhm is enough in sleep; the internal pull-up would
+    // drain about 70 uA all the time the door is closed.
+    gpio_pullup_dis(REED_GPIO);
+    // Not locked: wake as soon as the door closes, to lock it
+    if (!isLocked()) esp_sleep_enable_ext1_wakeup(1ULL << REED_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
+
+    esp_sleep_enable_ext0_wakeup(TOUCH_GPIO, 1);
+    esp_sleep_enable_timer_wakeup(REPORT_INTERVAL_US);
+    Serial.flush();
+    esp_deep_sleep_start();
 }
 
 // =====================================================================
@@ -2026,7 +2204,7 @@ void setupServerRoutes() {
         int   rssi = WiFi.RSSI();
         const char* st = currentState == LOCK_OPEN     ? "LOCK_OPEN"
                        : currentState == READER_ACTIVE ? "READER_ACTIVE" : "IDLE";
-        String json; json.reserve(256);
+        String json; json.reserve(384);
         json += "{\"state\":\"";   json += st;
         json += "\",\"temp\":";    json += isnan(cachedTemp) ? "-99" : String(cachedTemp, 1);
         json += ",\"hum\":";       json += isnan(cachedHum)  ? "-1"  : String(cachedHum,  1);
@@ -2036,7 +2214,11 @@ void setupServerRoutes() {
         json += ",\"rssi\":";      json += rssi;
         json += ",\"uptime\":";    json += millis() / 1000;
         json += ",\"buffered\":";  json += rtcCount;
-        json += ",\"usb\":";       json += usbHostPresent() ? "true" : "false";
+        json += ",\"usb\":";       json += usbPowerPresent() ? "true" : "false";
+        json += ",\"locked\":";      json += isLocked() ? "true" : "false";
+        json += ",\"door_closed\":"; json += lockLogic.doorClosed ? "true" : "false";
+        json += ",\"source\":\"";    json += powerSource();
+        json += "\",\"charge\":\"";  json += chargeState(); json += "\"";
         json += ",\"net\":\"";
         json += apActive ? "ap" : (wifiMode == WM_CONNECTED ? "sta" : "off");
         json += "\",\"ip\":\"";
@@ -2222,7 +2404,7 @@ void setupServerRoutes() {
             if (!req->authenticate(www_username, www_password)) { req->send(401); return; }
             if (!index) {
                 otaBusy = true;
-                servo.detach();               // never move the lock mid-update
+                servoOff();                   // never move the lock mid-update
                 Serial.printf("[OTA] Uploading: %s\n", filename.c_str());
                 if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) Update.printError(Serial);
             }
@@ -2247,28 +2429,28 @@ void setupServerRoutes() {
         String cmd = req->hasParam("cmd") ? req->getParam("cmd")->value() : "";
 
         if (cmd == "posA") {
-            servo.attach(SERVO_PIN);
-            servo.write(SERVO_DEG_A);
+            servoMove(SERVO_DEG_A);   // relocks by itself while the door is closed
             req->send(200, "application/json", "{\"ok\":true}");
 
         } else if (cmd == "posB") {
-            servo.attach(SERVO_PIN);
-            servo.write(SERVO_DEG_B);
+            servoMove(SERVO_DEG_B);
             req->send(200, "application/json", "{\"ok\":true}");
 
         } else if (cmd == "stop") {
-            servo.detach();
+            servoOff();
             req->send(200, "application/json", "{\"ok\":true}");
 
         } else if (cmd == "save") {
             String dir  = req->hasParam("dir") ? req->getParam("dir")->value() : "A";
-            motorDirSwapped = (dir == "B");
+            bool swapped = (dir == "B");
+            if (swapped != motorDirSwapped) setBoltPos(BOLT_UNKNOWN);   // the ends traded meaning
+            motorDirSwapped = swapped;
             prefs.putBool("m_dir", motorDirSwapped);
             Serial.printf("[CALIB] saved: dir=%s\n", dir.c_str());
             req->send(200, "application/json", "{\"ok\":true}");
 
         } else if (cmd == "batread") {
-            float raw = (analogReadMilliVolts(BAT_ADC) / 1000.0f) * 2.0f; // uncalibrated
+            float raw = readBatRaw(); // uncalibrated
             String json = "{\"ok\":true,\"raw_v\":" + String(raw, 3) +
                           ",\"cal_v\":" + String(raw * batCalFactor, 3) +
                           ",\"factor\":" + String(batCalFactor, 4) + "}";
@@ -2277,7 +2459,7 @@ void setupServerRoutes() {
         } else if (cmd == "batcal") {
             if (!req->hasParam("v")) { req->send(400, "application/json", "{\"ok\":false}"); return; }
             float measured = req->getParam("v")->value().toFloat();
-            float raw = (analogReadMilliVolts(BAT_ADC) / 1000.0f) * 2.0f; // uncalibrated
+            float raw = readBatRaw(); // uncalibrated
             if (measured <= 0.5f || raw <= 0.5f) {
                 req->send(400, "application/json", "{\"ok\":false}");
                 return;
@@ -2320,6 +2502,14 @@ void setupServerRoutes() {
         json += ",\"v\":";   json += String(bat.vbat, 3);
         json += ",\"pct\":"; json += bat.pct;
         json += "}";
+
+        json += ",\"power\":{\"source\":\""; json += powerSource();
+        json += "\",\"charge\":\"";          json += chargeState();
+        json += "\",\"rail_ok\":";           json += digitalRead(RAIL_PG_PIN) ? "true" : "false";
+        json += "},\"door_closed\":";        json += lockLogic.doorClosed ? "true" : "false";
+        json += ",\"bolt\":\"";
+        json += boltPos == BOLT_LOCKED ? "locked" : boltPos == BOLT_UNLOCKED ? "unlocked" : "unknown";
+        json += "\"";
 
         json += ",\"bat_samples\":[";
         for (int i = 0; i < BAT_SAMPLES; i++) {
@@ -2428,32 +2618,41 @@ void setupServerRoutes() {
 // =====================================================================
 void setup() {
     Serial.begin(115200);
-    // USB detection: drop the RX pull-up, add pulldown — line then reads
-    // HIGH only while the CH343 bridge is USB-powered (see usbHostPresent)
-    gpio_pullup_dis(UART_RX_GPIO);
-    gpio_pulldown_en(UART_RX_GPIO);
+    boardPinsInit();
+    batMutex = xSemaphoreCreateMutex();
     delay(300);
     bootCount++;
     Serial.printf("[SYS] Boot #%u  (ESP32-S3-WROOM-1 N16R8)\n", bootCount);
 
     esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     if      (cause == ESP_SLEEP_WAKEUP_EXT0)  wakeReason = WAKE_TOUCH;
+    else if (cause == ESP_SLEEP_WAKEUP_EXT1)  wakeReason = WAKE_DOOR;
     else if (cause == ESP_SLEEP_WAKEUP_TIMER) wakeReason = WAKE_TIMER;
     else                                       wakeReason = WAKE_BOOT;
 
+    // Load prefs (incl. battery calibration) BEFORE sampling — otherwise the
+    // periodic report ignores the saved calibration factor.
+    prefs.begin("safe-app", false);
+    settingsLoad();
+    fwRollbackCheck();
+    motorDirSwapped = prefs.getBool("m_dir", true);
+    batCalFactor    = prefs.getFloat("bat_cal", 1.0f);
+    boltPos         = (BoltPos)prefs.getUChar("bolt", BOLT_UNKNOWN);
+    lockLogic.begin(readDoorClosed(), millis());
+
+    // Power was lost: drive the bolts again even if they were locked, once
+    // the door reads closed. With the door open nothing moves.
+    if (wakeReason == WAKE_BOOT) setBoltPos(BOLT_UNKNOWN);
+    // Report wake that finds the door closed but not locked: lock it now
+    if (wakeReason == WAKE_TIMER && !isLocked() && lockLogic.doorClosed) wakeReason = WAKE_DOOR;
+
     Serial.printf("[SYS] Wake: %s\n",
         wakeReason == WAKE_TOUCH ? "TOUCH" :
-        wakeReason == WAKE_TIMER ? "TIMER" : "BOOT");
+        wakeReason == WAKE_TIMER ? "TIMER" :
+        wakeReason == WAKE_DOOR  ? "DOOR"  : "BOOT");
 
     // ── Timer Wake: read sensors, report, go back to sleep ───────────
     if (wakeReason == WAKE_TIMER) {
-        // Load prefs (incl. battery calibration) BEFORE sampling — otherwise
-        // this periodic report ignores the saved calibration factor.
-        prefs.begin("safe-app", false);
-        settingsLoad();
-        fwRollbackCheck();
-        batCalFactor = prefs.getFloat("bat_cal", 1.0f);
-
         ds18.begin();
         ds18.requestTemperatures();
         delay(750);
@@ -2498,69 +2697,60 @@ void setup() {
             if (connectMQTT()) {
                 mqttPublishDiscovery();
                 mqttFlushBuffer();
-                mqttPublishState(t, NAN, bat, true);
+                mqttPublishState(t, NAN, bat, isLocked());
                 for (int i = 0; i < 20; i++) { mqttClient.loop(); delay(100); }
                 mqttClient.disconnect();
             } else {
-                rtcAddRecord(t, NAN, (uint8_t)bat, 0, 0);
+                rtcAddRecord(t, NAN, (uint8_t)bat, isLocked() ? 0 : 2, 0);
             }
             WiFi.disconnect(true);
             WiFi.mode(WIFI_OFF);
         } else {
             if (ntpEpoch > 0) ntpEpoch += (uint32_t)(REPORT_INTERVAL_US / 1000000ULL);
             graphAddPoint(t, bat);
-            rtcAddRecord(t, NAN, (uint8_t)bat, 0, 0);
+            rtcAddRecord(t, NAN, (uint8_t)bat, isLocked() ? 0 : 2, 0);
             Serial.println("[WiFi] Timeout — data buffered");
         }
 
         fwMarkValid();   // completed report cycle = healthy firmware
         Serial.println("[SYS] Timer wake done — returning to deep sleep");
-        ring.clear(); ring.show();
-        rtc_gpio_init(SERVO_PIN_GPIO);
-        rtc_gpio_set_direction(SERVO_PIN_GPIO, RTC_GPIO_MODE_OUTPUT_ONLY);
-        rtc_gpio_set_level(SERVO_PIN_GPIO, 0);
-        rtc_gpio_hold_en(SERVO_PIN_GPIO);
-        esp_sleep_enable_ext0_wakeup(TOUCH_GPIO, 1);
-        esp_sleep_enable_timer_wakeup(REPORT_INTERVAL_US);
-        esp_deep_sleep_start();
+        enterDeepSleep();
     }
 
     // ── Touch Wake / Boot: normal operation ─────────────────────────
     ring.begin();
     ring.setBrightness(60);
-    ring.show();
 
     pinMode(TOUCH_PIN,        INPUT_PULLDOWN);
-    pinMode(BOOST_12V_EN_PIN, OUTPUT);
     pinMode(D0_PIN,           INPUT_PULLUP);
     pinMode(D1_PIN,           INPUT_PULLUP);
-    digitalWrite(BOOST_12V_EN_PIN, LOW);
-
-    pinMode(SERVO_PIN, OUTPUT);
 
     attachInterrupt(digitalPinToInterrupt(D0_PIN), rfid_isr_d0, FALLING);
     attachInterrupt(digitalPinToInterrupt(D1_PIN), rfid_isr_d1, FALLING);
 
-    prefs.begin("safe-app", false);
-    settingsLoad();
-    fwRollbackCheck();
-    motorDirSwapped = prefs.getBool("m_dir", true);
-    batCalFactor    = prefs.getFloat("bat_cal", 1.0f);
     wifiLoadNets();
 
     // Release RTC hold on servo pin BEFORE driving it
-    if (wakeReason == WAKE_TOUCH) {
+    if (cause != ESP_SLEEP_WAKEUP_UNDEFINED) {
         rtc_gpio_hold_dis(SERVO_PIN_GPIO);
         rtc_gpio_deinit(SERVO_PIN_GPIO);
     }
+    pinMode(SERVO_PIN, OUTPUT);
+    digitalWrite(SERVO_PIN, LOW);
 
-    // Ensure door is locked on every startup/wake
-    servoLock();
-    servoDetachAt = millis() + SERVO_DETACH_MS;
+    // Locking is left to lockTick(): only with the door closed
 
     // ── Reader is live HERE — everything below is non-blocking ──────
-    setSystemState(READER_ACTIVE);
-    if (wakeReason == WAKE_TOUCH) {
+    if (wakeReason == WAKE_DOOR) {
+        setSystemState(IDLE);
+        sleepTimeoutMs = DOOR_WAKE_TIMEOUT_MS;
+        addLog("Door closed — locking");
+    } else {
+        setSystemState(READER_ACTIVE);
+    }
+    if (wakeReason == WAKE_DOOR) {
+        // nothing more to announce
+    } else if (wakeReason == WAKE_TOUCH) {
         addLog("Touch wake — reader activated");
         Serial.printf("[SYS] Reader active %lums after boot\n", millis());
     } else {
@@ -2591,12 +2781,8 @@ void loop() {
     static unsigned long lastLedMs = 0;
     if (millis() - lastLedMs >= 20) { lastLedMs = millis(); ledUpdate(); }
 
-    // Detach servo after it has had time to reach position
-    if (servoDetachAt > 0 && millis() >= servoDetachAt) {
-        servo.detach();
-        servoDetachAt = 0;
-        Serial.println("[SERVO] Detached");
-    }
+    // Door sensor, bolts and servo power
+    lockTick();
 
     // Networking — connect FSM, NTP/MQTT, AP lifetime. All non-blocking.
     wifiTick();
@@ -2670,7 +2856,7 @@ void loop() {
     if (batPctAvg >= 0 && mqttClient.connected() &&
         millis() - lastMqttMs >= MQTT_PERIODIC_MS) {
         lastMqttMs = millis();
-        mqttPublishState(cachedTemp, cachedHum, batPctAvg, currentState != LOCK_OPEN);
+        mqttPublishState(cachedTemp, cachedHum, batPctAvg, isLocked());
     }
 
     // Persistent log sensor (every 10 min, independent of MQTT)
@@ -2683,7 +2869,8 @@ void loop() {
     static bool lastTouch = LOW;
     bool touch = digitalRead(TOUCH_PIN);
     if (touch == HIGH && lastTouch == LOW) {
-        activityTimer = millis();
+        activityTimer  = millis();
+        sleepTimeoutMs = SLEEP_TIMEOUT_MS;
         if (currentState == IDLE)               setSystemState(READER_ACTIVE);
         else if (currentState == READER_ACTIVE) stateTimer = millis();
         // Touch is the trigger for the setup-AP fallback when offline
@@ -2739,10 +2926,10 @@ void loop() {
                         char buf[52]; snprintf(buf, sizeof(buf), "Denied: card #%u", finalCode);
                         addLog(buf);
                         plogAdd(cachedTemp, (uint8_t)constrain(batPctAvg >= 0 ? batPctAvg : getBatteryPct(), 0, 100), 3);
-                        rtcAddRecord(cachedTemp, cachedHum, getBatteryPct(), 0, 3, finalCode);
+                        rtcAddRecord(cachedTemp, cachedHum, getBatteryPct(), isLocked() ? 0 : 2, 3, finalCode);
                         if (mqttClient.connected()) {
                             mqttPublishEvent("denied", finalCode);
-                            mqttPublishState(cachedTemp, cachedHum, getBatteryPct(), true);
+                            mqttPublishState(cachedTemp, cachedHum, getBatteryPct(), isLocked());
                         }
                     }
                 }
@@ -2756,32 +2943,23 @@ void loop() {
         }
     }
 
-    // Auto-lock 10s after motor finishes opening
-    if (currentState == LOCK_OPEN && lockHoldStart > 0 && millis() - lockHoldStart > LOCK_HOLD_MS) {
-        addLog("Door locked");
-        setSystemState(IDLE);
-        if (mqttClient.connected())
-            mqttPublishState(cachedTemp, cachedHum, getBatteryPct(), true);
-    }
-
-    // Idle timeout → deep sleep (never while OTA runs or setup AP is up)
-    if (currentState == IDLE && !otaBusy && !apActive &&
-        millis() - activityTimer > SLEEP_TIMEOUT_MS) {
+    // Idle timeout → deep sleep (never while OTA runs, setup AP is up or the
+    // bolts still have to move). A door left open does not block sleep:
+    // closing it wakes the board and locks.
+    bool lockPending = servoDetachAt > 0 || (!isLocked() && lockLogic.doorClosed);
+    if (currentState != READER_ACTIVE && !lockPending && !otaBusy && !apActive &&
+        millis() - activityTimer > sleepTimeoutMs) {
+        if (!isLocked()) {
+            addLog("Door left open");
+            if (mqttClient.connected()) { mqttPublishEvent("door_left_open"); mqttClient.loop(); delay(100); }
+        }
         fwMarkValid();   // made it to a clean sleep = healthy firmware
         addLog("Idle timeout — going to sleep");
         Serial.printf("[SYS] No activity for %lus — entering deep sleep\n",
                       (millis() - activityTimer) / 1000);
         WiFi.disconnect(true);
         WiFi.mode(WIFI_OFF);
-        servo.detach();
-        ring.clear(); ring.show();
-        rtc_gpio_init(SERVO_PIN_GPIO);
-        rtc_gpio_set_direction(SERVO_PIN_GPIO, RTC_GPIO_MODE_OUTPUT_ONLY);
-        rtc_gpio_set_level(SERVO_PIN_GPIO, 0);
-        rtc_gpio_hold_en(SERVO_PIN_GPIO);
-        esp_sleep_enable_ext0_wakeup(TOUCH_GPIO, 1);
-        esp_sleep_enable_timer_wakeup(REPORT_INTERVAL_US);
-        esp_deep_sleep_start();
+        enterDeepSleep();
     }
 
     yield();
