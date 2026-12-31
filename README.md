@@ -13,7 +13,6 @@
 - [Overview](#overview)
 - [Features](#features)
 - [Hardware](#hardware)
-- [Wiring Diagram](#wiring-diagram)
 - [Software Stack](#software-stack)
 - [Configuration](#configuration)
 - [Web Interface](#web-interface)
@@ -29,26 +28,11 @@
 
 ## Overview
 
-SmartSafe Pro turns an ESP32 into a full-featured electronic safe controller. It reads **Wiegand 26-bit RFID cards**, serves a **Hebrew-language web interface** over Wi-Fi, publishes sensor and access events to **Home Assistant via MQTT autodiscovery**, and conserves battery with **ESP32 deep sleep** — waking on touch or on a 30-minute timer.
+SmartSafe Pro turns an ESP32-S3 into an electronic safe controller. It reads **Wiegand 26-bit RFID cards**, serves a web interface over Wi-Fi, publishes sensor and access events to **Home Assistant via MQTT autodiscovery**, and saves battery with **deep sleep**: it wakes on touch, on a 10-minute timer, or when a door that was left open closes.
 
-The lock mechanism uses an **SG90 continuous-rotation servo** driven by timed PWM bursts. The servo latches the lock open or closed mechanically, and the PWM signal is cut immediately after movement so the motor draws no holding current.
+A worm gearmotor turns a crank half a turn and slides two bolts. A Hall sensor at each end of travel tells the firmware where the bolts really are, and the worm gear holds them with no power. A servo can be used instead: build with `-D LOCK_DRIVE=0`.
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                        ESP32 DevKit                         │
-│                                                             │
-│  RFID Reader ─────── Wiegand D0/D1 (GPIO 5 / 13)          │
-│  Touch Button ─────── GPIO 32 (EXT0 wake source)           │
-│  12 V Boost Enable ── GPIO 14  (powers RFID reader)        │
-│  Servo Signal ──────── GPIO 25  (50 Hz PWM)                │
-│  DHT11 ─────────────── GPIO 4                               │
-│  Battery ADC ────────── GPIO 35 (voltage divider ÷2)       │
-│  LED Red / Green ──── GPIO 19 / 18                         │
-│                                                             │
-│  Web UI  ──── http://smartsafe.local  (HTTP Basic Auth)    │
-│  MQTT    ──── Home Assistant autodiscovery on port 1883    │
-└─────────────────────────────────────────────────────────────┘
-```
+> **Firmware 3.x runs on main board v2.1 only.** Older hardware has other pins and no power switches: keep it on 2.2.4.
 
 ---
 
@@ -59,76 +43,43 @@ The lock mechanism uses an **SG90 continuous-rotation servo** driven by timed PW
 | **Access control** | Wiegand 26-bit RFID reader; unlimited cards stored in NVS flash |
 | **Edit mode** | Present master card to toggle registration/deletion of other cards |
 | **Remote unlock** | Authenticated HTTP GET with API token; 2 s cooldown protection |
-| **Environmental** | DHT11 temperature & humidity, sampled every 3 s |
+| **Environmental** | DS18B20 temperature |
 | **Battery** | 6-sample ADC window with median-based outlier filtering; averaged value updated every minute, reported to MQTT every 10 minutes |
 | **Web dashboard** | Single-page app (Hebrew RTL), live polling every 5 s |
 | **Web monitor** | Raw sensor data, machine state, last RFID code at `/monitor` |
-| **Servo calibration** | Browser-based calibration page at `/calib` — adjust direction and duration, saved to NVS |
-| **Startup calibration** | On every power-on, servo performs open → 10 s wait → lock to confirm known position |
+| **Servo calibration** | Browser-based page at `/calib`: test both ends and swap the direction, saved to NVS |
+| **Door sensor** | The bolts are driven out only after the door has read closed for 2 s |
+| **Power status** | USB-C, solar or battery, and the charger state, on the dashboard and in the API |
 | **Dual Wi-Fi** | `WiFiMulti` fallback between two configured networks |
 | **MQTT** | Home Assistant MQTT autodiscovery for temperature, humidity, battery, lock state, last event, boot count |
-| **Deep sleep** | Sleeps after 2 min idle; wakes on GPIO touch or 30-minute timer |
-| **Offline buffering** | Up to 200 sensor records survive deep sleep in RTC RAM and are flushed to MQTT on next connection |
+| **Deep sleep** | Sleeps after 5 min idle; wakes on touch, a 10-minute timer, or the door closing while not locked |
+| **Offline buffering** | Up to 72 sensor records survive deep sleep in RTC RAM and are flushed to MQTT on next connection |
 
 ---
 
 ## Hardware
 
-| Component | Notes |
-|---|---|
-| ESP32 DevKit (38-pin or 30-pin) | Any variant with GPIO 32 capable of EXT0 wake |
-| Wiegand RFID reader (125 kHz or 13.56 MHz) | DATA0 → GPIO 5, DATA1 → GPIO 13 |
-| SG90 continuous-rotation servo | Signal → GPIO 25; powered from 5 V rail |
-| Boost converter enable | MOSFET gate on GPIO 14; powers 12 V RFID reader rail |
-| DHT11 sensor | GPIO 4, 3.3 V supply |
-| Voltage divider (2× 100 kΩ + 0.1 µF cap) | Halves battery voltage into GPIO 35 (max 3.3 V) |
-| Touch / wake button | GPIO 32, active HIGH |
-| Dual LED (red / green) | GPIO 19 / 18, 220 Ω series resistors |
+Main board v2.1, ESP32-S3-WROOM-1 **N16R8** (GPIO 35–37 belong to the PSRAM and stay unused).
 
-> **Note:** GPIO 12 is avoided for the second Wiegand line — it affects the boot-strapping voltage on some ESP32 modules.
+| Signal | GPIO | Notes |
+|---|---|---|
+| Wiegand D0 / D1 | 42 / 41 | Level shifted on the board |
+| Reader 12 V enable | 14 | Load switch and boost converter |
+| Touch button | 7 | Active HIGH, EXT0 wake |
+| Door sensor (reed) | 9 | To GND, LOW = door closed, EXT1 wake |
+| DS18B20 | 16 | OneWire |
+| Lock motor IN1 / IN2 | 12 / 13 | DRV8213, connector J12, current limited to 0.4 A by R70 = 6.2K: I = 0.51 V / (R70 × 205 µA/A) |
+| Lock motor current | 5 | 1.27 V per A with R70 = 6.2K |
+| End sensors: locked / open | 10 / 11 | J13, LOW at that end |
+| End sensor supply | 3 | On only while moving and at wake-up |
+| Servo signal / power enable | 8 / 21 | Fallback on J6, power only while moving |
+| LED data / power enable | 6 / 47 | 14 × WS2812: 12 in the ring, then lock light, then battery light |
+| Battery ADC / divider enable | 4 / 15 | ÷2, connected only while sampling |
+| Charger PG / STAT1 / STAT2 | 17 / 18 / 19 | MCP73871, open drain |
+| Input selector status | 20 | TPS2116: HIGH = USB-C, LOW = solar, valid only while PG is LOW |
+| 4.5 V rail power good | 48 | |
 
----
-
-## Wiring Diagram
-
-```
-Battery (+)──┬──[100 kΩ]──┬──GPIO 35
-             │             │
-             │           [100 kΩ]
-             │             │
-             │           [0.1 µF]
-             │             │
-             │            GND
-             │
-             └── Boost converter Vin
-                      │
-               GPIO 14 → MOSFET gate → Boost EN
-                      │
-               Boost Vout (12 V) → RFID reader VCC
-
-Servo (SG90 continuous rotation):
-  Red   → 5 V
-  Brown → GND
-  Orange (signal) → GPIO 25  (50 Hz PWM, 16-bit LEDC)
-    1.0 ms pulse → opens lock
-    2.0 ms pulse → closes lock
-    0 V (no signal) → motor stops; latch holds mechanically
-
-RFID Reader:
-  VCC  → Boost 12 V (or 5 V depending on reader model)
-  GND  → GND
-  D0   → GPIO 5
-  D1   → GPIO 13
-
-DHT11:
-  VCC → 3.3 V
-  GND → GND
-  DAT → GPIO 4  (4.7 kΩ pull-up to 3.3 V)
-
-Touch button:
-  One leg → GPIO 32
-  Other   → 3.3 V  (INPUT_PULLDOWN configured in firmware)
-```
+Every enable has a pull-down on the board, so it is off in deep sleep. GPIO 19/20 are the chip's USB pins; the firmware switches the USB peripheral off to use them as inputs.
 
 ---
 
@@ -138,8 +89,9 @@ Touch button:
 PlatformIO / Arduino framework on espressif32
 │
 ├── ESPAsyncWebServer-esphome  ^3.1.0   — async HTTP server
-├── DHT sensor library          ^1.4.6   — DHT11/22 driver
-├── Adafruit Unified Sensor     ^1.1.14  — sensor abstraction
+├── OneWire, DallasTemperature           — DS18B20 driver
+├── Adafruit NeoPixel                    — status LEDs
+├── ESP32Servo                           — lock servo
 └── PubSubClient                ^2.8     — MQTT client
 ```
 
@@ -175,33 +127,24 @@ const char* mqtt_pass   = "YOUR_MQTT_PASSWORD";
 uint32_t masterKey = YOUR_MASTER_CARD_CODE;
 ```
 
-### Timing constants (`main.cpp`)
+### Timing constants
+
+At the top of `src/main_s3.cpp`; the door and lock timings are in `include/lock_logic.h`.
 
 | Macro | Default | Purpose |
 |---|---|---|
-| `LOCK_OPEN_MS` | 15 000 ms | How long the lock stays open after auth |
-| `LOCK_COOLDOWN_MS` | 2 000 ms | Minimum time between consecutive unlocks |
-| `READER_TIMEOUT_MS` | 15 000 ms | RFID reader auto-shutoff if no card presented |
-| `WIEGAND_TIMEOUT_US` | 200 000 µs | Inter-bit silence that marks end of Wiegand frame |
-| `BOOSTER_SETTLING_MS` | 80 ms | Grace period after enabling 12 V rail before reading RFID bits |
-| `SERVO_MOVE_MS` | 850 ms | Duration of each servo rotation burst (tune to your latch travel) |
-| `SLEEP_TIMEOUT_MS` | 120 000 ms | Idle time before entering deep sleep (2 minutes) |
-| `REPORT_INTERVAL_US` | 1 800 s | Deep-sleep timer wake interval (30 minutes) |
-| `BAT_SAMPLE_MS` | 10 000 ms | Battery ADC sample interval |
-| `BAT_SAMPLES` | 6 | Sample window size (one full minute) |
-| `BAT_OUTLIER_V` | 0.3 V | Max deviation from median to be included in average |
-| `MQTT_PERIODIC_MS` | 600 000 ms | MQTT battery report interval when awake (10 minutes) |
+| `DOOR_SETTLE_MS` | 2 000 ms | Door must read closed this long before the bolts move out |
+| `LOCK_HOLD_MS` | 10 000 ms | Time to pull the door open after an unlock |
+| `MOTOR_OVERRUN_MS` | 400 ms | Keeps running after the end sensor switches; tune so the crank stops at dead centre (`include/lock_motor.h`) |
+| `MOTOR_TIMEOUT_MS` | 5 000 ms | Per attempt |
+| `MOTOR_ATTEMPTS` | 3 | Attempts per move, each in the opposite direction |
+| `LOCK_RETRY_MS`, `LOCK_MAX_FAILS` | 60 s, 3 | Wait after a failed lock, and when to give up |
+| `SERVO_DETACH_MS` | 1 500 ms | Servo is powered this long per move |
+| `SLEEP_TIMEOUT_MS` | 300 000 ms | Idle time before deep sleep |
+| `DOOR_WAKE_TIMEOUT_MS` | 60 000 ms | Same, after waking only to lock the door |
+| `REPORT_INTERVAL_US` | 600 s | Deep-sleep report interval |
 
-### Servo calibration
-
-Direction and duration can be adjusted live from the browser at `/calib` without reflashing. Settings are stored in NVS and survive power cycles. The firmware defaults are:
-
-| Direction | Duty cycle | Effect |
-|---|---|---|
-| Unlock (A) | 1.0 ms pulse (duty 3276 / 65535) | Rotates servo to open latch |
-| Lock (B) | 2.0 ms pulse (duty 6553 / 65535) | Rotates servo to close latch |
-
-If the servo turns the wrong way, swap the direction in `/calib` — no hardware changes needed.
+If the servo turns the wrong way, swap the direction in `/calib`.
 
 ---
 
@@ -222,7 +165,7 @@ Served at `http://smartsafe.local` (mDNS) or the device IP on port 80. Protected
 ### Monitor (`/monitor`)
 
 Raw diagnostic view — no authentication required on the local network:
-- DHT11 raw readings and computed values
+- DS18B20 reading
 - Battery ADC raw value, voltage, and filtered average
 - Current machine state
 - Last RFID code scanned
@@ -230,8 +173,8 @@ Raw diagnostic view — no authentication required on the local network:
 ### Calibration (`/calib`)
 
 Browser-based servo tuning page (HTTP Basic Auth):
-- Test CW / CCW rotation with a configurable duration
-- Save direction and move duration permanently to NVS
+- Test both end positions. This moves the bolts even with the door open
+- Save the direction permanently to NVS
 - Changes take effect immediately without reboot
 
 ---
@@ -263,11 +206,15 @@ All endpoints require HTTP Basic Auth unless noted.
   "battery":  78,
   "rssi":     -62,
   "uptime":   143,
-  "buffered": 0
+  "buffered": 0,
+  "locked":      true,
+  "door_closed": true,
+  "source":      "solar",
+  "charge":      "charging"
 }
 ```
 
-`state` is one of `IDLE`, `READER_ACTIVE`, `LOCK_OPEN`.
+`state` is one of `IDLE`, `READER_ACTIVE`, `LOCK_OPEN`. `source` is `usb`, `solar` or `battery`. `charge` is `charging`, `full`, `fault` (cell temperature or timer) or `off`. The example is not complete.
 
 ---
 
@@ -283,9 +230,10 @@ The device publishes MQTT autodiscovery messages on first connect, so entities a
 | `homeassistant/sensor/smartsafe_pro/humidity/config` | HA discovery JSON | ✓ |
 | `homeassistant/sensor/smartsafe_pro/battery/config` | HA discovery JSON | ✓ |
 | `homeassistant/binary_sensor/smartsafe_pro/lock/config` | HA discovery JSON | ✓ |
+| `homeassistant/binary_sensor/smartsafe_pro/door/config` | HA discovery JSON | ✓ |
 | `homeassistant/sensor/smartsafe_pro/last_event/config` | HA discovery JSON | ✓ |
 | `homeassistant/sensor/smartsafe_pro/boot_count/config` | HA discovery JSON | ✓ |
-| `smartsafe/state` | `{"temp":24.5,"hum":55,"battery":78,"locked":true,"boot_count":12}` | ✓ |
+| `smartsafe/state` | `{"temp":24.5,"hum":55,"battery":78,"locked":true,"door_closed":true,"boot_count":12}` | ✓ |
 | `smartsafe/events` | `{"event":"rfid_open","card":123456,"uptime":143}` | ✗ |
 | `smartsafe/availability` | (reserved) | — |
 
@@ -296,30 +244,29 @@ The device publishes MQTT autodiscovery messages on first connect, so entities a
 | `rfid_open` | Authorised RFID card presented |
 | `web_open` | Remote unlock via web dashboard |
 | `denied` | Unknown RFID card presented |
+| `door_left_open` | Going to sleep with the door open |
+| `lock_failed`, `unlock_failed` | The motor jammed, an end sensor failed or the end was not reached |
+| `not_locked` | Going to sleep with the door closed but not locked, after locking failed |
+
+The lock entity follows the Home Assistant convention for `device_class: lock`: **on = unlocked**. Before 3.0.0 it was the other way round.
 
 ---
 
 ## State Machine
 
-```
-          ┌──────────────────────────────────────┐
-          │                                      │ 2 min idle
-          ▼                                      │
-       ┌──────────┐   Touch / Web open   ┌───────────────┐
- Boot  │          │─────────────────────►│ READER_ACTIVE │
- Touch │   IDLE   │                      └───────────────┘
- Timer │          │◄──────────┐                  │ Valid card /
-       └──────────┘  15 s     │                  │ web token
-            │      elapsed    │                  ▼
-            │                 │           ┌────────────┐
-            ▼                 └───────────│  LOCK_OPEN │
-       DEEP SLEEP                         └────────────┘
-```
+- **IDLE** — reader off. Deep sleep after 5 minutes.
+- **READER_ACTIVE** — reader powered, waiting for a card; times out to IDLE.
+- **LOCK_OPEN** — unlocked by a card or from the web; ends when the bolts lock again.
 
-- **IDLE** — Servo PWM signal off (latch holds mechanically); 12 V boost off; edit mode cleared. Enters deep sleep after 2 minutes of inactivity.
-- **READER_ACTIVE** — 12 V boost enabled; Wiegand ISR active; times out after 15 s.
-- **LOCK_OPEN** — Servo has rotated to open position; PWM signal cut; auto-closes after 15 s.
-- **DEEP SLEEP** — Full deep sleep; wakes on GPIO 32 touch (→ IDLE) or 30-minute timer (→ sample sensors → MQTT → back to sleep).
+Locking does not depend on the state. The bolts move out when all of these hold:
+
+1. They are not already known to be locked.
+2. The door has read closed for 2 seconds without a break.
+3. The door was opened since the unlock, or 10 seconds have passed.
+
+If the door is pulled open while the bolts are coming out, they go back in. With the door open nothing locks, for as long as it takes. After a power loss the firmware reads the end sensors and locks once the door reads closed. It never unlocks a locked safe by itself.
+
+If the motor jams it stops, then tries again in the other direction, three attempts in all. After three failed locks it gives up until the door moves or someone uses the safe, and reports `lock_failed`. If the door sensor fails or is unplugged the safe does not lock, and reports so.
 
 **Edit mode** (card management) is entered by presenting the master card while in `READER_ACTIVE`. The next card scanned is registered if unknown, or deleted if it already exists.
 
@@ -329,33 +276,16 @@ The device publishes MQTT autodiscovery messages on first connect, so entities a
 
 | Wake reason | Behaviour |
 |---|---|
-| **Boot** | Full init — startup calibration, Wi-Fi, web server, RFID ready, enters IDLE |
-| **Touch (EXT0, GPIO 32)** | Full init (no calibration) — enters IDLE directly |
-| **Timer (30 min)** | Reads DHT11 + battery, connects Wi-Fi, flushes RTC buffer, publishes MQTT, **returns to sleep immediately** |
-
-### Startup calibration
-
-On every power-on (not on deep sleep wake), the servo performs a calibration sequence before the system becomes active:
-
-1. Rotate to **open** position for 850 ms
-2. Hold open for **10 seconds**
-3. Rotate to **closed** (locked) position for 850 ms
-
-This guarantees the latch is in a known locked state regardless of its position at shutdown. The sequence is skipped on deep sleep wakes (`RTC_DATA_ATTR` flag).
-
-### Idle timeout
-
-After **2 minutes** of inactivity in IDLE mode the device:
-1. Disconnects Wi-Fi
-2. Enables EXT0 wake on GPIO 32 (touch)
-3. Enables timer wake at 30-minute interval
-4. Enters `esp_deep_sleep_start()`
+| **Boot** | Full init, reader on; locks if the door is closed |
+| **Touch** | Full init, reader on |
+| **Timer (10 min)** | Reads temperature and battery, publishes over MQTT, returns to sleep |
+| **Door closed** | Only armed when sleeping unlocked: locks, stays awake 1 minute, sleeps |
 
 ---
 
 ## RTC Data Buffer
 
-Up to **200 records** survive across deep-sleep cycles in RTC RAM (`RTC_DATA_ATTR`). Each record is 20 bytes:
+Up to **72 records** survive across deep-sleep cycles in RTC RAM (`RTC_DATA_ATTR`). Each record is 20 bytes:
 
 ```cpp
 struct SensorRecord {
@@ -368,7 +298,7 @@ struct SensorRecord {
     uint8_t  reserved;
     uint32_t card_code;
 };
-// Total: 20 bytes × 200 entries = 4 000 bytes of RTC RAM
+// Total: 20 bytes × 72 entries = 1 440 bytes of RTC RAM
 ```
 
 On the next successful MQTT connection all buffered records are flushed with a `"buffered":true` flag so Home Assistant history remains continuous.
@@ -383,14 +313,15 @@ On the next successful MQTT connection all buffered records are flushed with a `
 # Install dependencies and build
 pio run
 
-# Flash to ESP32 on COM3 (adjust upload_port in platformio.ini)
+# Flash (adjust upload_port in platformio.ini)
 pio run --target upload
+
+# Lock logic unit tests on the PC
+pio test -e native
 
 # Open serial monitor at 115 200 baud
 pio device monitor
 ```
-
-The `platformio.ini` targets `esp32dev` board, Arduino framework, upload/monitor on `COM3` at 115 200 baud.
 
 ---
 
