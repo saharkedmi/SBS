@@ -20,7 +20,7 @@
 #include "lock_logic.h"
 #include "lock_motor.h"
 
-#define FW_VERSION "3.1.0"
+#define FW_VERSION "3.1.1"
 
 // =====================================================================
 // Pin Map — main board v2.1, ESP32-S3-WROOM-1 N16R8
@@ -40,7 +40,7 @@
 #define SERVO_PWR_EN_PIN 21   // servo supply
 #define MOT_IN1_PIN      12   // lock gearmotor driver (DRV8213); both LOW = asleep
 #define MOT_IN2_PIN      13
-#define MOT_ISENSE_PIN   5    // ADC1 — motor current, 0.68 V per A
+#define MOT_ISENSE_PIN   5    // ADC1 — motor current, 1.27 V per A with R70 = 6.2K
 #define SENS_V_PIN       3    // supplies the end sensors and their pull-ups
 #define END_LOCK_PIN     10   // LOW = bolts fully out (locked)
 #define END_OPEN_PIN     11   // LOW = bolts fully in (open)
@@ -81,7 +81,7 @@
 #define WIEGAND_TIMEOUT_US  200000
 #define BOOSTER_SETTLING_MS 80
 #define SERVO_DETACH_MS     1500   // ms after write before cutting servo signal and power
-#define MOTOR_LIMIT_MV      430    // current sense above this = at the 0.75 A limit (510 mV)
+#define MOTOR_LIMIT_MV      430    // at the driver's current limit; it trips at 510 mV whatever R70 is
 #define RAIL_SETTLING_MS    5      // load switch rise time (servo, LEDs)
 #define BAT_SETTLING_MS     3      // battery divider: 5 kOhm into 100 nF
 

@@ -68,8 +68,8 @@ Main board v2.1, ESP32-S3-WROOM-1 **N16R8** (GPIO 35–37 belong to the PSRAM an
 | Touch button | 7 | Active HIGH, EXT0 wake |
 | Door sensor (reed) | 9 | To GND, LOW = door closed, EXT1 wake |
 | DS18B20 | 16 | OneWire |
-| Lock motor IN1 / IN2 | 12 / 13 | DRV8213, connector J12, current limited to 0.75 A |
-| Lock motor current | 5 | 0.68 V per A |
+| Lock motor IN1 / IN2 | 12 / 13 | DRV8213, connector J12, current limited to 0.4 A by R70 = 6.2K: I = 0.51 V / (R70 × 205 µA/A) |
+| Lock motor current | 5 | 1.27 V per A with R70 = 6.2K |
 | End sensors: locked / open | 10 / 11 | J13, LOW at that end |
 | End sensor supply | 3 | On only while moving and at wake-up |
 | Servo signal / power enable | 8 / 21 | Fallback on J6, power only while moving |

@@ -6,7 +6,7 @@ void setUp() {}
 void tearDown() {}
 
 // Crank and bolt model: 0 deg = locked, 180 deg = open. An end sensor is
-// active within the last 2 mm of the 18 mm travel.
+// active within the last 2 mm of the 16 mm travel.
 struct Sim {
     LockMotor m;
     double   deg = 180, speed = 75;         // deg/s: half a turn in 2.4 s
@@ -15,9 +15,9 @@ struct Sim {
     uint32_t now = 1000;
     int      maxAttempt = 0;
 
-    double bolt() const { return 9.0 * (1 - cos(deg * M_PI / 180)); }   // mm from locked
+    double bolt() const { return 8.0 * (1 - cos(deg * M_PI / 180)); }   // mm from locked
     bool lockEnd() const { return lockStuck || (!lockDead && bolt() < 2); }
-    bool openEnd() const { return !openDead && bolt() > 16; }
+    bool openEnd() const { return !openDead && bolt() > 14; }
 
     void step() {
         now += 5;
