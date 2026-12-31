@@ -18,11 +18,12 @@
 #include <driver/gpio.h>
 #include <soc/usb_serial_jtag_struct.h>
 #include "lock_logic.h"
+#include "lock_motor.h"
 
-#define FW_VERSION "3.0.0"
+#define FW_VERSION "3.1.0"
 
 // =====================================================================
-// Pin Map — main board v2.0, ESP32-S3-WROOM-1 N16R8
+// Pin Map — main board v2.1, ESP32-S3-WROOM-1 N16R8
 // Firmware 3.x is for this board only: 2.x used other Wiegand pins and had
 // no power switches, so do not flash 3.x on older hardware.
 // GPIO 26–37 = internal flash/PSRAM (35–37 because the PSRAM is octal)
@@ -37,6 +38,12 @@
 #define REED_PIN         9    // RTC GPIO — door sensor to GND: LOW = door closed
 #define BOOST_12V_EN_PIN 14   // reader supply (load switch + 12 V boost)
 #define SERVO_PWR_EN_PIN 21   // servo supply
+#define MOT_IN1_PIN      12   // lock gearmotor driver (DRV8213); both LOW = asleep
+#define MOT_IN2_PIN      13
+#define MOT_ISENSE_PIN   5    // ADC1 — motor current, 0.68 V per A
+#define SENS_V_PIN       3    // supplies the end sensors and their pull-ups
+#define END_LOCK_PIN     10   // LOW = bolts fully out (locked)
+#define END_OPEN_PIN     11   // LOW = bolts fully in (open)
 #define LED_PWR_EN_PIN   47   // LED supply
 #define BATT_MEAS_EN_PIN 15   // connects the battery divider
 #define DHTPIN           16   // DS18B20 OneWire
@@ -53,6 +60,13 @@
 #define LED_IDX_LOCK     (RING_COUNT)       // green = locked, red = not locked
 #define LED_IDX_BATTERY  (RING_COUNT + 1)   // blue = charging, else green/amber/red
 
+// What moves the bolts: the gearmotor on J12 + J13, or the servo on J6
+#define LOCK_DRIVE_SERVO 0
+#define LOCK_DRIVE_MOTOR 1
+#ifndef LOCK_DRIVE
+#define LOCK_DRIVE       LOCK_DRIVE_MOTOR
+#endif
+
 // Compile-time GPIO enum constants required by RTC/sleep API
 #define SERVO_PIN_GPIO   GPIO_NUM_8
 #define TOUCH_GPIO       GPIO_NUM_7
@@ -67,6 +81,7 @@
 #define WIEGAND_TIMEOUT_US  200000
 #define BOOSTER_SETTLING_MS 80
 #define SERVO_DETACH_MS     1500   // ms after write before cutting servo signal and power
+#define MOTOR_LIMIT_MV      430    // current sense above this = at the 0.75 A limit (510 mV)
 #define RAIL_SETTLING_MS    5      // load switch rise time (servo, LEDs)
 #define BAT_SETTLING_MS     3      // battery divider: 5 kOhm into 100 nF
 
@@ -355,6 +370,20 @@ BoltPos       boltTarget      = BOLT_UNKNOWN;
 unsigned long sleepTimeoutMs  = SLEEP_TIMEOUT_MS;
 
 bool isLocked() { return boltPos == BOLT_LOCKED; }
+
+// Shared with motorTask()
+portMUX_TYPE     motorMux     = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t     motorTaskH   = nullptr;
+volatile bool    motorBusy    = false;
+volatile bool    motorDone    = false;   // finished, not yet handled by lockTick()
+volatile bool    motorOk      = false;
+volatile uint8_t motorFault   = MF_NONE;
+volatile uint8_t motorReq     = 0;       // 0 none, 1 move to motorReqTo, 2 stop
+volatile BoltPos motorReqTo   = BOLT_UNKNOWN;
+bool             manualMove   = false;   // started from the calibration page
+
+// Survives deep sleep: locking failed too often, timer wakes stop retrying
+RTC_DATA_ATTR bool lockGaveUp = false;
 
 Servo servo;
 
@@ -952,7 +981,12 @@ void apTick() {
 }
 
 // =====================================================================
-// Servo Control — angular servo on SERVO_PIN (GPIO 8)
+// Lock drive
+//
+// Gearmotor (default): motorTask() runs LockMotor (lock_motor.h) every 5 ms,
+// so slow network calls in loop() cannot delay the stop at the end sensor.
+//
+// Servo (fallback) — angular servo on SERVO_PIN (GPIO 8)
 // A = 0 deg, B = 180 deg. motorDirSwapped: true -> A(0)=lock, B(180)=unlock
 // Reverted from 90 back to 180 — the mechanism needs the full swing to
 // fully seat; 90 left it straining against a hard stop indefinitely
@@ -964,15 +998,85 @@ void apTick() {
 int lockAngle()   { return motorDirSwapped ? SERVO_DEG_A : SERVO_DEG_B; }
 int unlockAngle() { return motorDirSwapped ? SERVO_DEG_B : SERVO_DEG_A; }
 
+const char* boltPosName() {
+    return boltPos == BOLT_LOCKED ? "locked" : boltPos == BOLT_UNLOCKED ? "unlocked" : "unknown";
+}
+
 void setBoltPos(BoltPos p) {
     if (p == boltPos) return;
     boltPos = p;
     prefs.putUChar("bolt", (uint8_t)p);
 }
 
-// Cut signal and power. The crank sits at dead centre at both ends, so the
-// bolts stay put without holding current.
-void servoOff() {
+static void motorDrive(int8_t dir, bool brake) {
+    if (!motorDirSwapped) dir = -dir;
+    digitalWrite(MOT_IN1_PIN, brake || dir > 0);
+    digitalWrite(MOT_IN2_PIN, brake || dir < 0);
+}
+
+static bool motorAtLimit() {
+    // The driver chops at its limit, so take the highest of a few samples
+    uint32_t mv = 0;
+    for (int i = 0; i < 4; i++) mv = max(mv, analogReadMilliVolts(MOT_ISENSE_PIN));
+    return mv > MOTOR_LIMIT_MV;
+}
+
+void motorTask(void*) {
+    LockMotor m;
+    for (;;) {
+        if (!m.busy()) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        portENTER_CRITICAL(&motorMux);
+        uint8_t req = motorReq; BoltPos to = motorReqTo; motorReq = 0;
+        portEXIT_CRITICAL(&motorMux);
+
+        bool wasBusy = m.busy();
+        if (req == 2) m.stop();
+        if (req == 1) { digitalWrite(SENS_V_PIN, HIGH); m.start(to, millis()); }
+        if (m.busy()) {
+            m.tick(digitalRead(END_LOCK_PIN) == LOW, digitalRead(END_OPEN_PIN) == LOW,
+                   m.drive != 0 && motorAtLimit(), millis());
+            motorDrive(m.drive, m.brake);
+        }
+        if (!m.busy() && (wasBusy || req)) {
+            motorDrive(0, false);
+            digitalWrite(SENS_V_PIN, LOW);
+            portENTER_CRITICAL(&motorMux);
+            if (motorReq != 1) {              // no newer move waiting
+                motorOk = m.reached; motorFault = m.fault;
+                motorDone = true; motorBusy = false;
+            }
+            portEXIT_CRITICAL(&motorMux);
+        }
+        if (m.busy()) vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+static void motorRequest(uint8_t req, BoltPos to) {
+    portENTER_CRITICAL(&motorMux);
+    motorReq = req; motorReqTo = to;
+    if (req == 1) { motorBusy = true; motorDone = false; }
+    portEXIT_CRITICAL(&motorMux);
+    if (motorTaskH) xTaskNotifyGive(motorTaskH);
+}
+
+// Where the bolts really are, from the end sensors. Only while nothing moves.
+BoltPos readBoltSensors() {
+    digitalWrite(SENS_V_PIN, HIGH);
+    delay(MOTOR_WARMUP_MS);
+    bool lockEnd = digitalRead(END_LOCK_PIN) == LOW, openEnd = digitalRead(END_OPEN_PIN) == LOW;
+    digitalWrite(SENS_V_PIN, LOW);
+    if (lockEnd == openEnd) return BOLT_UNKNOWN;
+    return lockEnd ? BOLT_LOCKED : BOLT_UNLOCKED;
+}
+
+// Cut signal and power. The servo crank sits at dead centre at both ends, so
+// the bolts stay put without holding current; the worm gear cannot be pushed back.
+void boltsStop() {
+    if (LOCK_DRIVE == LOCK_DRIVE_MOTOR) {
+        if (motorBusy) motorRequest(2, BOLT_UNKNOWN);
+        return;
+    }
     servo.detach();
     pinMode(SERVO_PIN, OUTPUT);
     digitalWrite(SERVO_PIN, LOW);
@@ -980,27 +1084,30 @@ void servoOff() {
     servoDetachAt = 0;
 }
 
-void servoMove(int angle) {
+bool boltsMoving() {
+    return LOCK_DRIVE == LOCK_DRIVE_MOTOR ? (motorBusy || motorDone) : servoDetachAt > 0;
+}
+
+void moveBolts(BoltPos target, bool manual = false) {
     // The web server calls this from its own task. Mark the move first, so
     // lockTick() in loop() cannot start a lock in the middle of it.
-    servoDetachAt = millis() + SERVO_DETACH_MS;
-    boltTarget = (angle == lockAngle()) ? BOLT_LOCKED : BOLT_UNLOCKED;
-    if (boltTarget == BOLT_UNLOCKED) lockLogic.onUnlock(millis());
+    if (LOCK_DRIVE == LOCK_DRIVE_MOTOR) {
+        portENTER_CRITICAL(&motorMux); motorBusy = true; portEXIT_CRITICAL(&motorMux);
+    } else {
+        servoDetachAt = millis() + SERVO_DETACH_MS;
+    }
+    manualMove = manual;
+    boltTarget = target;
+    if (target == BOLT_UNLOCKED) { lockLogic.onUnlock(millis()); lockGaveUp = false; }
     setBoltPos(BOLT_UNKNOWN);          // until the move has finished
+    Serial.printf("[LOCK] %s\n", target == BOLT_LOCKED ? "Locking" : "Unlocking");
+
+    if (LOCK_DRIVE == LOCK_DRIVE_MOTOR) { motorRequest(1, target); return; }
     digitalWrite(SERVO_PWR_EN_PIN, HIGH);
     delay(RAIL_SETTLING_MS);
     servo.attach(SERVO_PIN);
-    servo.write(angle);
+    servo.write(target == BOLT_LOCKED ? lockAngle() : unlockAngle());
     servoDetachAt = millis() + SERVO_DETACH_MS;
-}
-
-void servoUnlock() {
-    Serial.printf("[SERVO] Unlock -> %d deg\n", unlockAngle());
-    servoMove(unlockAngle());
-}
-void servoLock() {
-    Serial.printf("[SERVO] Lock -> %d deg\n", lockAngle());
-    servoMove(lockAngle());
 }
 
 // =====================================================================
@@ -1515,7 +1622,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 <div class="step-num">Step 1</div>
 <div class="sec">Test positions</div>
 <div class="card">
-  <div class="lbl">Move servo to each endpoint to see which physically opens/closes the lock</div>
+  <div class="lbl">Move the bolts to each end to see which one opens the lock. This also works with the door open.</div>
   <div class="row">
     <button class="btn ba" onclick="api('cmd=posA')">&#9654; Position A &mdash; 0&deg;</button>
     <button class="btn bb" onclick="api('cmd=posB')">&#9654; Position B &mdash; 180&deg;</button>
@@ -1526,7 +1633,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 <div class="step-num">Step 2</div>
 <div class="sec">Set open position</div>
 <div class="card">
-  <div class="lbl">Select which position opens the lock</div>
+  <div class="lbl">Select which position opens the lock. With the gearmotor the end sensors decide where each end is; swapping only reverses the turning direction and the two buttons above.</div>
   <div class="row">
     <button class="btn ba" onclick="setDir('A')">A (0&deg;) = Open &#10003;</button>
     <button class="btn bb" onclick="setDir('B')">B (180&deg;) = Open &#10003;</button>
@@ -2075,7 +2182,7 @@ void setSystemState(SystemState newState) {
         Serial.println("[FSM] READER_ACTIVE");
     } else if (newState == LOCK_OPEN) {
         plogAdd(cachedTemp, (uint8_t)constrain(batPctAvg >= 0 ? batPctAvg : getBatteryPct(), 0, 100), 1);
-        servoUnlock();
+        moveBolts(BOLT_UNLOCKED);
         digitalWrite(BOOST_12V_EN_PIN, LOW);
         lastUnlockTime = millis();
         Serial.println("[FSM] LOCK_OPEN — unlocking");
@@ -2096,22 +2203,49 @@ void lockTick() {
             mqttPublishState(cachedTemp, cachedHum, getBatteryPct(), isLocked());
     }
 
-    // Move finished: cut signal and power, record where the bolts are
-    if (servoDetachAt > 0 && (long)(millis() - servoDetachAt) >= 0) {
-        servoOff();
+    // The door was pulled open while the bolts were coming out: take them back,
+    // or they would stop it from closing
+    if (boltsMoving() && boltTarget == BOLT_LOCKED && !manualMove && !lockLogic.doorClosed) {
+        addLog("Door opened while locking");
+        moveBolts(BOLT_UNLOCKED);
+    }
+
+    bool finished, ok = true;
+    if (LOCK_DRIVE == LOCK_DRIVE_MOTOR) {
+        portENTER_CRITICAL(&motorMux);
+        finished = motorDone && !motorBusy; ok = motorOk;
+        if (finished) motorDone = false;
+        portEXIT_CRITICAL(&motorMux);
+    } else {
+        finished = servoDetachAt > 0 && (long)(millis() - servoDetachAt) >= 0;
+        if (finished) boltsStop();
+    }
+    if (finished) {
         // Bolts out with the door open (calibration page) is not "locked"
-        setBoltPos(boltTarget == BOLT_LOCKED && !lockLogic.doorClosed ? BOLT_UNKNOWN : boltTarget);
-        Serial.printf("[SERVO] Off, bolts %s\n", isLocked() ? "locked" : "open");
+        setBoltPos(!ok || (boltTarget == BOLT_LOCKED && !lockLogic.doorClosed) ? BOLT_UNKNOWN : boltTarget);
+        Serial.printf("[LOCK] Done, bolts %s\n", boltPosName());
         if (isLocked()) {
+            lockLogic.onLocked();
+            lockGaveUp = false;
             addLog("Door locked");
             plogAdd(cachedTemp, (uint8_t)constrain(batPctAvg >= 0 ? batPctAvg : getBatteryPct(), 0, 100), 2);
+        }
+        if (!ok && motorFault != MF_NONE) {
+            const char* why = motorFault == MF_JAM ? "jammed" : motorFault == MF_SENSOR ? "end sensor fault" : "end not reached";
+            addLog((String(boltTarget == BOLT_LOCKED ? "Locking failed: " : "Unlocking failed: ") + why).c_str());
+            Serial.printf("[LOCK] Failed: %s\n", why);
+            if (boltTarget == BOLT_LOCKED) {
+                lockLogic.onLockFailed(millis());
+                lockGaveUp = lockLogic.gaveUp();
+            }
+            if (mqttClient.connected()) mqttPublishEvent(boltTarget == BOLT_LOCKED ? "lock_failed" : "unlock_failed");
         }
         if (mqttClient.connected())
             mqttPublishState(cachedTemp, cachedHum, getBatteryPct(), isLocked());
     }
 
-    if (servoDetachAt == 0 && !otaBusy && lockLogic.shouldLock(boltPos, millis())) {
-        servoLock();
+    if (!boltsMoving() && !otaBusy && lockLogic.shouldLock(boltPos, millis())) {
+        moveBolts(BOLT_LOCKED);
         if (currentState == LOCK_OPEN) setSystemState(IDLE);
     }
 }
@@ -2124,10 +2258,11 @@ void boardPinsInit() {
     USB_SERIAL_JTAG.conf0.usb_pad_enable = 0;
 
     const uint8_t outputs[] = { BOOST_12V_EN_PIN, SERVO_PWR_EN_PIN, LED_PWR_EN_PIN,
-                                BATT_MEAS_EN_PIN, LED_PIN };
+                                BATT_MEAS_EN_PIN, LED_PIN, MOT_IN1_PIN, MOT_IN2_PIN, SENS_V_PIN };
     for (uint8_t pin : outputs) { digitalWrite(pin, LOW); pinMode(pin, OUTPUT); digitalWrite(pin, LOW); }
 
-    const uint8_t inputs[] = { CHG_PG_PIN, CHG_STAT1_PIN, CHG_STAT2_PIN, SRC_STAT_PIN, RAIL_PG_PIN };
+    const uint8_t inputs[] = { CHG_PG_PIN, CHG_STAT1_PIN, CHG_STAT2_PIN, SRC_STAT_PIN, RAIL_PG_PIN,
+                               END_LOCK_PIN, END_OPEN_PIN };
     for (uint8_t pin : inputs) pinMode(pin, INPUT);   // pulled up on the board
 
     rtc_gpio_hold_dis(REED_GPIO);      // may be held after an EXT1 wake
@@ -2135,7 +2270,10 @@ void boardPinsInit() {
 }
 
 void enterDeepSleep() {
-    servoOff();
+    boltsStop();
+    digitalWrite(MOT_IN1_PIN, LOW);
+    digitalWrite(MOT_IN2_PIN, LOW);
+    digitalWrite(SENS_V_PIN, LOW);
     digitalWrite(BOOST_12V_EN_PIN, LOW);
     digitalWrite(LED_PIN, LOW);
     digitalWrite(LED_PWR_EN_PIN, LOW);
@@ -2149,8 +2287,9 @@ void enterDeepSleep() {
     // The board's 1.4 MOhm is enough in sleep; the internal pull-up would
     // drain about 70 uA all the time the door is closed.
     gpio_pullup_dis(REED_GPIO);
-    // Not locked: wake as soon as the door closes, to lock it
-    if (!isLocked()) esp_sleep_enable_ext1_wakeup(1ULL << REED_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
+    // Door open: wake as soon as it closes, to lock it. With the door already
+    // closed (locking failed) this would wake the board again at once.
+    if (!isLocked() && !readDoorClosed()) esp_sleep_enable_ext1_wakeup(1ULL << REED_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
 
     esp_sleep_enable_ext0_wakeup(TOUCH_GPIO, 1);
     esp_sleep_enable_timer_wakeup(REPORT_INTERVAL_US);
@@ -2404,7 +2543,7 @@ void setupServerRoutes() {
             if (!req->authenticate(www_username, www_password)) { req->send(401); return; }
             if (!index) {
                 otaBusy = true;
-                servoOff();                   // never move the lock mid-update
+                boltsStop();                  // never move the lock mid-update
                 Serial.printf("[OTA] Uploading: %s\n", filename.c_str());
                 if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) Update.printError(Serial);
             }
@@ -2429,15 +2568,16 @@ void setupServerRoutes() {
         String cmd = req->hasParam("cmd") ? req->getParam("cmd")->value() : "";
 
         if (cmd == "posA") {
-            servoMove(SERVO_DEG_A);   // relocks by itself while the door is closed
+            moveBolts(lockAngle() == SERVO_DEG_A ? BOLT_LOCKED : BOLT_UNLOCKED, true);   // relocks by itself while the door is closed
             req->send(200, "application/json", "{\"ok\":true}");
 
         } else if (cmd == "posB") {
-            servoMove(SERVO_DEG_B);
+            moveBolts(lockAngle() == SERVO_DEG_B ? BOLT_LOCKED : BOLT_UNLOCKED, true);
             req->send(200, "application/json", "{\"ok\":true}");
 
         } else if (cmd == "stop") {
-            servoOff();
+            boltsStop();
+            lockLogic.onUnlock(millis());   // leaves 10 s before it locks by itself
             req->send(200, "application/json", "{\"ok\":true}");
 
         } else if (cmd == "save") {
@@ -2508,8 +2648,8 @@ void setupServerRoutes() {
         json += "\",\"rail_ok\":";           json += digitalRead(RAIL_PG_PIN) ? "true" : "false";
         json += "},\"door_closed\":";        json += lockLogic.doorClosed ? "true" : "false";
         json += ",\"bolt\":\"";
-        json += boltPos == BOLT_LOCKED ? "locked" : boltPos == BOLT_UNLOCKED ? "unlocked" : "unknown";
-        json += "\"";
+        json += boltPosName();
+        json += "\",\"lock_fault\":"; json += (int)motorFault;   // 0 none, 1 sensor, 2 jam, 3 timeout
 
         json += ",\"bat_samples\":[";
         for (int i = 0; i < BAT_SAMPLES; i++) {
@@ -2640,11 +2780,17 @@ void setup() {
     boltPos         = (BoltPos)prefs.getUChar("bolt", BOLT_UNKNOWN);
     lockLogic.begin(readDoorClosed(), millis());
 
-    // Power was lost: drive the bolts again even if they were locked, once
-    // the door reads closed. With the door open nothing moves.
+    if (LOCK_DRIVE == LOCK_DRIVE_MOTOR) {
+        setBoltPos(readBoltSensors());   // also notices the mechanical emergency release
+        if (wakeReason != WAKE_TIMER) lockGaveUp = false;
+        xTaskCreatePinnedToCore(motorTask, "lockmotor", 4096, nullptr, 5, &motorTaskH, 1);
+    } else
+
+    // Servo after a power loss: drive the bolts again even if they were locked,
+    // once the door reads closed. With the door open nothing moves.
     if (wakeReason == WAKE_BOOT) setBoltPos(BOLT_UNKNOWN);
     // Report wake that finds the door closed but not locked: lock it now
-    if (wakeReason == WAKE_TIMER && !isLocked() && lockLogic.doorClosed) wakeReason = WAKE_DOOR;
+    if (wakeReason == WAKE_TIMER && !isLocked() && lockLogic.doorClosed && !lockGaveUp) wakeReason = WAKE_DOOR;
 
     Serial.printf("[SYS] Wake: %s\n",
         wakeReason == WAKE_TOUCH ? "TOUCH" :
@@ -2946,12 +3092,13 @@ void loop() {
     // Idle timeout → deep sleep (never while OTA runs, setup AP is up or the
     // bolts still have to move). A door left open does not block sleep:
     // closing it wakes the board and locks.
-    bool lockPending = servoDetachAt > 0 || (!isLocked() && lockLogic.doorClosed);
+    bool lockPending = boltsMoving() || (!isLocked() && lockLogic.doorClosed && !lockLogic.gaveUp());
     if (currentState != READER_ACTIVE && !lockPending && !otaBusy && !apActive &&
         millis() - activityTimer > sleepTimeoutMs) {
         if (!isLocked()) {
-            addLog("Door left open");
-            if (mqttClient.connected()) { mqttPublishEvent("door_left_open"); mqttClient.loop(); delay(100); }
+            const char* ev = lockLogic.doorClosed ? "not_locked" : "door_left_open";
+            addLog(lockLogic.doorClosed ? "Sleeping without locking" : "Door left open");
+            if (mqttClient.connected()) { mqttPublishEvent(ev); mqttClient.loop(); delay(100); }
         }
         fwMarkValid();   // made it to a clean sleep = healthy firmware
         addLog("Idle timeout — going to sleep");

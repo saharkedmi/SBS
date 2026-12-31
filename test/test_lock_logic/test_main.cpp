@@ -60,6 +60,25 @@ void test_millis_wraparound() {
     TEST_ASSERT_TRUE (l.shouldLock(BOLT_UNLOCKED, t0 + LOCK_HOLD_MS));
 }
 
+void test_failed_lock_waits_then_gives_up() {
+    LockLogic l; l.begin(true, 0);
+    uint32_t t = DOOR_SETTLE_MS;
+    TEST_ASSERT_TRUE(l.shouldLock(BOLT_UNKNOWN, t));
+    for (int i = 0; i < LOCK_MAX_FAILS - 1; i++) {
+        l.onLockFailed(t);
+        TEST_ASSERT_FALSE(l.shouldLock(BOLT_UNKNOWN, t + LOCK_RETRY_MS - 10));
+        t += LOCK_RETRY_MS;
+        TEST_ASSERT_TRUE(l.shouldLock(BOLT_UNKNOWN, t));
+    }
+    l.onLockFailed(t);
+    TEST_ASSERT_TRUE(l.gaveUp());
+    TEST_ASSERT_EQUAL_UINT32(0, runUntilLock(l, BOLT_UNKNOWN, true, t, t + 600000));
+    // Opening and closing the door starts over
+    t += 600000;
+    runUntilLock(l, BOLT_UNKNOWN, false, t, t + 1000);
+    TEST_ASSERT_NOT_EQUAL(0, runUntilLock(l, BOLT_UNKNOWN, true, t + 1000, t + 5000));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_never_locks_with_door_open);
@@ -69,5 +88,6 @@ int main() {
     RUN_TEST(test_open_then_close_locks_after_settle);
     RUN_TEST(test_bouncing_door_restarts_settle);
     RUN_TEST(test_millis_wraparound);
+    RUN_TEST(test_failed_lock_waits_then_gives_up);
     return UNITY_END();
 }

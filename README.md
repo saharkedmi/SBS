@@ -30,9 +30,9 @@
 
 SmartSafe Pro turns an ESP32-S3 into an electronic safe controller. It reads **Wiegand 26-bit RFID cards**, serves a web interface over Wi-Fi, publishes sensor and access events to **Home Assistant via MQTT autodiscovery**, and saves battery with **deep sleep**: it wakes on touch, on a 10-minute timer, or when a door that was left open closes.
 
-A servo turns a crank half a turn and slides two bolts (0° = locked, 180° = open). The crank sits at dead centre at both ends, so the servo is powered only while it moves.
+A worm gearmotor turns a crank half a turn and slides two bolts. A Hall sensor at each end of travel tells the firmware where the bolts really are, and the worm gear holds them with no power. A servo can be used instead: build with `-D LOCK_DRIVE=0`.
 
-> **Firmware 3.x runs on main board v2.0 only.** Older hardware has other pins and no power switches: keep it on 2.2.4.
+> **Firmware 3.x runs on main board v2.1 only.** Older hardware has other pins and no power switches: keep it on 2.2.4.
 
 ---
 
@@ -59,7 +59,7 @@ A servo turns a crank half a turn and slides two bolts (0° = locked, 180° = op
 
 ## Hardware
 
-Main board v2.0, ESP32-S3-WROOM-1 **N16R8** (GPIO 35–37 belong to the PSRAM and stay unused).
+Main board v2.1, ESP32-S3-WROOM-1 **N16R8** (GPIO 35–37 belong to the PSRAM and stay unused).
 
 | Signal | GPIO | Notes |
 |---|---|---|
@@ -68,7 +68,11 @@ Main board v2.0, ESP32-S3-WROOM-1 **N16R8** (GPIO 35–37 belong to the PSRAM an
 | Touch button | 7 | Active HIGH, EXT0 wake |
 | Door sensor (reed) | 9 | To GND, LOW = door closed, EXT1 wake |
 | DS18B20 | 16 | OneWire |
-| Servo signal / power enable | 8 / 21 | Power only while moving |
+| Lock motor IN1 / IN2 | 12 / 13 | DRV8213, connector J12, current limited to 0.75 A |
+| Lock motor current | 5 | 0.68 V per A |
+| End sensors: locked / open | 10 / 11 | J13, LOW at that end |
+| End sensor supply | 3 | On only while moving and at wake-up |
+| Servo signal / power enable | 8 / 21 | Fallback on J6, power only while moving |
 | LED data / power enable | 6 / 47 | 14 × WS2812: 12 in the ring, then lock light, then battery light |
 | Battery ADC / divider enable | 4 / 15 | ÷2, connected only while sampling |
 | Charger PG / STAT1 / STAT2 | 17 / 18 / 19 | MCP73871, open drain |
@@ -131,6 +135,10 @@ At the top of `src/main_s3.cpp`; the door and lock timings are in `include/lock_
 |---|---|---|
 | `DOOR_SETTLE_MS` | 2 000 ms | Door must read closed this long before the bolts move out |
 | `LOCK_HOLD_MS` | 10 000 ms | Time to pull the door open after an unlock |
+| `MOTOR_OVERRUN_MS` | 400 ms | Keeps running after the end sensor switches; tune so the crank stops at dead centre (`include/lock_motor.h`) |
+| `MOTOR_TIMEOUT_MS` | 5 000 ms | Per attempt |
+| `MOTOR_ATTEMPTS` | 3 | Attempts per move, each in the opposite direction |
+| `LOCK_RETRY_MS`, `LOCK_MAX_FAILS` | 60 s, 3 | Wait after a failed lock, and when to give up |
 | `SERVO_DETACH_MS` | 1 500 ms | Servo is powered this long per move |
 | `SLEEP_TIMEOUT_MS` | 300 000 ms | Idle time before deep sleep |
 | `DOOR_WAKE_TIMEOUT_MS` | 60 000 ms | Same, after waking only to lock the door |
@@ -237,6 +245,8 @@ The device publishes MQTT autodiscovery messages on first connect, so entities a
 | `web_open` | Remote unlock via web dashboard |
 | `denied` | Unknown RFID card presented |
 | `door_left_open` | Going to sleep with the door open |
+| `lock_failed`, `unlock_failed` | The motor jammed, an end sensor failed or the end was not reached |
+| `not_locked` | Going to sleep with the door closed but not locked, after locking failed |
 
 The lock entity follows the Home Assistant convention for `device_class: lock`: **on = unlocked**. Before 3.0.0 it was the other way round.
 
@@ -254,7 +264,9 @@ Locking does not depend on the state. The bolts move out when all of these hold:
 2. The door has read closed for 2 seconds without a break.
 3. The door was opened since the unlock, or 10 seconds have passed.
 
-With the door open nothing locks, for as long as it takes. After a power loss the bolt position is unknown: the firmware locks once the door reads closed, and never unlocks by itself. If the door sensor fails or is unplugged the safe does not lock, and reports so.
+If the door is pulled open while the bolts are coming out, they go back in. With the door open nothing locks, for as long as it takes. After a power loss the firmware reads the end sensors and locks once the door reads closed. It never unlocks a locked safe by itself.
+
+If the motor jams it stops, then tries again in the other direction, three attempts in all. After three failed locks it gives up until the door moves or someone uses the safe, and reports `lock_failed`. If the door sensor fails or is unplugged the safe does not lock, and reports so.
 
 **Edit mode** (card management) is entered by presenting the master card while in `READER_ACTIVE`. The next card scanned is registered if unknown, or deleted if it already exists.
 
